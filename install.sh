@@ -30,3 +30,17 @@ else
   ln -s "$(pwd)/agents/AGENTS.md" ~/.config/opencode/AGENTS.md
   ln -s "$(pwd)/claude/settings.json" ~/.claude/settings.json
 fi
+
+# Agent skills: agents/skills is linked to ~/.config/agents/skills, then into each agent.
+# -n replaces an existing link instead of creating one inside the linked dir.
+for skill in "$(pwd)"/agents/skills/*/; do
+  name="$(basename "$skill")"
+  mkdir -p ~/.config/agents/skills
+  ln -sfn "${skill%/}" ~/.config/agents/skills/"$name"
+  for dir in ~/.claude/skills ~/.claude-personal/skills ~/.codex/skills ~/.config/opencode/skills; do
+    mkdir -p "$dir"
+    ln -sfn ~/.config/agents/skills/"$name" "$dir/$name"
+  done
+done
+mkdir -p ~/.local/bin
+ln -sfn ~/.config/agents/skills/apple-notes/scripts/apple-notes ~/.local/bin/apple-notes

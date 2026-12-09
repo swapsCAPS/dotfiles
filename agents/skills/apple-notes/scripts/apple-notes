@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Read-only search over the local Apple Notes database.
+
+Reads NoteStore.sqlite directly (needs Full Disk Access for the terminal).
+Never writes to the database; it is opened with mode=ro.
+"""
+
+import argparse
+import json
+import re
+import sqlite3
+import sys
+import zlib
+from datetime import datetime, timezone
+from pathlib import Path
+
+DB_PATH = Path.home() / "Library/Group Containers/group.com.apple.notes/NoteStore.sqlite"
+APPLE_EPOCH = 978307200  # 2001-01-01 in unix time
+ATTACHMENT = "￼"
+DELETED_FOLDER_TYPE = 1
+
+QUERY = """
+SELECT n.Z_PK, n.ZTITLE1, f.ZTITLE2, a.ZNAME, n.ZCREATIONDATE3, n.ZMODIFICATIONDATE1,
+       n.ZISPASSWORDPROTECTED, d.ZDATA
+FROM ZICCLOUDSYNCINGOBJECT n
+JOIN ZICNOTEDATA d ON d.Z_PK = n.ZNOTEDATA
+LEFT JOIN ZICCLOUDSYNCINGOBJECT f ON f.Z_PK = n.ZFOLDER
+LEFT JOIN ZICCLOUDSYNCINGOBJECT a ON a.Z_PK = n.ZACCOUNT7
+WHERE n.ZNOTEDATA IS NOT NULL
+  AND n.ZFOLDER IS NOT NULL
+  AND COALESCE(n.ZMARKEDFORDELETION, 0) = 0
+  AND COALESCE(f.ZFOLDERTYPE, 0) != ?
+ORDER BY n.ZMODIFICATIONDATE1 DESC
+"""
+
+
+ATTACHMENT_QUERY = """
+SELECT ZNOTE, ZIDENTIFIER, ZTYPEUTI, ZTITLE, ZURLSTRING, ZSUMMARY
+FROM ZICCLOUDSYNCINGOBJECT
+WHERE ZNOTE IS NOT NULL AND ZTYPEUTI IS NOT NULL
+"""
+
+ATTACHMENT_LABELS = {
+    "com.apple.paper": "handwriting",
+    "com.apple.drawing": "drawing",
+    "com.apple.drawing.2": "drawing",
+    "com.apple.notes.table": "table",
+}
+
+
+def read_varint(buf, pos):
+    result = shift = 0
+    while True:
+        byte = buf[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return result, pos
+        shift += 7
+
+
+def proto_fields(buf):
+    """Yield (field number, payload) for each length-delimited field; skip the rest."""
+    pos = 0
+    while pos < len(buf):
+        key, pos = read_varint(buf, pos)
+        number, wire = key >> 3, key & 7
+        if wire == 0:
+            _, pos = read_varint(buf, pos)
+        elif wire == 1:
+            pos += 8
+        elif wire == 5:
+            pos += 4
+        elif wire == 2:
+            length, pos = read_varint(buf, pos)
+            yield number, buf[pos:pos + length]
+            pos += length
+        else:
+            return
+
+
+def proto_field(buf, wanted):
+    return next((value for number, value in proto_fields(buf) if number == wanted), None)
+
+
+def parse_note(blob):
+    """Return (text, attachment ids in order) from NoteStoreProto.document(2).note(3)."""
+    if not blob:
+        return "", []
+    try:
+        buf = zlib.decompress(blob, 47)  # auto-detect gzip/zlib header
+        for number in (2, 3):
+            buf = proto_field(buf, number)
+            if buf is None:
+                return "", []
+        text, attachment_ids = "", []
+        for number, value in proto_fields(buf):
+            if number == 2:
+                text = value.decode("utf-8", "replace")
+            elif number == 5:  # attribute run
+                info = proto_field(value, 12)  # attachment_info
+                ident = info and proto_field(info, 1)
+                if ident:
+                    attachment_ids.append(ident.decode("utf-8", "replace"))
+        return text, attachment_ids
+    except (zlib.error, IndexError):
+        return "", []
+
+
+def attachment_text(row):
+    uti, title, url, summary = row
+    label = ATTACHMENT_LABELS.get(uti, "image" if uti.startswith("public.") and uti != "public.url" else "attachment")
+    if uti == "public.url":
+        return f"[link: {title or ''} {url or ''}]".replace("  ", " ")
+    if summary and summary.strip():
+        return f"[{label}:\n{summary.strip()}\n]"
+    return f"[{label}{': ' + title if title else ''}]"
+
+
+def note_text(blob, attachments):
+    text, ids = parse_note(blob)
+    pieces = iter(attachments.get(i) for i in ids)
+    def replace(_):
+        found = next(pieces, None)
+        return attachment_text(found) if found else "[attachment]"
+    return re.sub(ATTACHMENT, replace, text)
+
+
+def to_iso(apple_ts):
+    if apple_ts is None:
+        return None
+    return datetime.fromtimestamp(apple_ts + APPLE_EPOCH, timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def load_notes():
+    if not DB_PATH.exists():
+        sys.exit(f"apple-notes: database not found at {DB_PATH}")
+    try:
+        con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+        rows = con.execute(QUERY, (DELETED_FOLDER_TYPE,)).fetchall()
+        attachments = {ident: rest for _, ident, *rest in con.execute(ATTACHMENT_QUERY)}
+    except sqlite3.DatabaseError as err:
+        sys.exit(f"apple-notes: cannot read {DB_PATH} ({err}). Grant the terminal Full Disk Access.")
+    notes = []
+    for pk, title, folder, account, created, modified, locked, data in rows:
+        notes.append({
+            "id": pk,
+            "title": title or "(untitled)",
+            "folder": folder,
+            "account": account,
+            "created": to_iso(created),
+            "modified": to_iso(modified),
+            "locked": bool(locked),
+            "body": "[locked note]" if locked else note_text(data, attachments),
+        })
+    return notes
+
+
+def filter_notes(notes, args):
+    if args.folder:
+        wanted = args.folder.lower()
+        notes = [n for n in notes if (n["folder"] or "").lower() == wanted]
+    if args.since:
+        notes = [n for n in notes if n["modified"] and n["modified"] >= args.since]
+    return notes
+
+
+def snippet(body, pattern, width=90):
+    flat = re.sub(r"\s+", " ", body).strip()
+    match = pattern.search(flat)
+    if not match:
+        return flat[:width * 2]
+    start = max(0, match.start() - width)
+    end = min(len(flat), match.end() + width)
+    return ("…" if start else "") + flat[start:end] + ("…" if end < len(flat) else "")
+
+
+def compile_terms(args):
+    flags = re.IGNORECASE
+    if args.regex:
+        return [re.compile(t, flags) for t in args.terms]
+    return [re.compile(re.escape(t), flags) for t in args.terms]
+
+
+def cmd_search(args):
+    patterns = compile_terms(args)
+    combine = any if args.any else all
+    hits = []
+    for note in filter_notes(load_notes(), args):
+        text = note["title"] + "\n" + note["body"]
+        if not combine(p.search(text) for p in patterns):
+            continue
+        score = sum(10 * len(p.findall(note["title"])) + len(p.findall(note["body"])) for p in patterns)
+        first = next(p for p in patterns if p.search(text))
+        hits.append({**note, "score": score, "snippet": snippet(note["body"], first)})
+    hits.sort(key=lambda n: (n["score"], n["modified"] or ""), reverse=True)
+    hits = hits[:args.limit]
+    if args.json:
+        print(json.dumps([{k: v for k, v in n.items() if k != "body"} for n in hits], ensure_ascii=False, indent=2))
+        return
+    if not hits:
+        print("No matching notes.")
+        return
+    for n in hits:
+        print(f"[{n['id']}] {n['title']}  ({n['folder']}, modified {n['modified']}, score {n['score']})")
+        print(f"    {n['snippet']}")
+
+
+def cmd_show(args):
+    notes = load_notes()
+    wanted = args.note.lower()
+    matches = [n for n in notes if args.note.isdigit() and n["id"] == int(args.note)] or \
+              [n for n in notes if n["title"].lower() == wanted] or \
+              [n for n in notes if wanted in n["title"].lower()]
+    if not matches:
+        sys.exit(f"apple-notes: no note matches {args.note!r}")
+    if len(matches) > 1:
+        print(f"{len(matches)} notes match {args.note!r}; pass an id:", file=sys.stderr)
+        for n in matches[:20]:
+            print(f"[{n['id']}] {n['title']}  ({n['folder']}, modified {n['modified']})", file=sys.stderr)
+        sys.exit(2)
+    n = matches[0]
+    if args.json:
+        print(json.dumps(n, ensure_ascii=False, indent=2))
+        return
+    print(f"# {n['title']}")
+    print(f"id: {n['id']} | folder: {n['folder']} | created: {n['created']} | modified: {n['modified']}")
+    print()
+    print(n["body"])
+
+
+def cmd_list(args):
+    notes = filter_notes(load_notes(), args)[:args.limit]
+    if args.json:
+        print(json.dumps([{k: v for k, v in n.items() if k != "body"} for n in notes], ensure_ascii=False, indent=2))
+        return
+    for n in notes:
+        print(f"[{n['id']}] {n['title']}  ({n['folder']}, modified {n['modified']})")
+
+
+def cmd_folders(args):
+    counts = {}
+    for n in load_notes():
+        counts[n["folder"]] = counts.get(n["folder"], 0) + 1
+    for folder, count in sorted(counts.items(), key=lambda kv: (kv[0] or "").lower()):
+        print(f"{folder}\t{count}")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="apple-notes", description="Read-only search over local Apple Notes.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_filters(p, limit):
+        p.add_argument("-f", "--folder", help="only notes in this folder (case-insensitive exact name)")
+        p.add_argument("--since", help="only notes modified on/after this date, e.g. 2026-11-01")
+        p.add_argument("-n", "--limit", type=int, default=limit, help=f"max results (default {limit})")
+        p.add_argument("--json", action="store_true", help="JSON output")
+
+    p = sub.add_parser("search", help="search titles and bodies (all terms must match by default)")
+    p.add_argument("terms", nargs="+")
+    p.add_argument("--any", action="store_true", help="match notes containing any term instead of all")
+    p.add_argument("-E", "--regex", action="store_true", help="treat terms as regular expressions")
+    add_filters(p, 20)
+    p.set_defaults(func=cmd_search)
+
+    p = sub.add_parser("show", help="print a note's full text by id or title")
+    p.add_argument("note", help="numeric id from search/list, or (part of) the title")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p.set_defaults(func=cmd_show)
+
+    p = sub.add_parser("list", help="list notes, most recently modified first")
+    add_filters(p, 30)
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("folders", help="list folders with note counts")
+    p.set_defaults(func=cmd_folders)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
