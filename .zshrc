@@ -29,11 +29,6 @@ export PATH="$HOME/.opencode/bin:$PATH"
 # cargo
 export PATH="$HOME/.cargo/bin:$PATH"
 
-# Claude Code: `claude` = personal (Pro, ~/.claude-personal), `devai-claude` = org (~/.claude).
-# devai-claude spawns the binary directly, so this function doesn't affect it.
-claude() { CLAUDE_CONFIG_DIR="$HOME/.claude-personal" command claude "$@"; }
-
-
 # Try to source our env vars
 if [ -f $HOME/.env ]; then
     . $HOME/.env
@@ -96,3 +91,7 @@ if [ -f $HOME/.aliases ]; then
     . $HOME/.aliases
 fi
 
+# Work-only setup lives in a separate private repo, linked to ~/.zshrc.work on work machines
+if [ -f $HOME/.zshrc.work ]; then
+    . $HOME/.zshrc.work
+fi
